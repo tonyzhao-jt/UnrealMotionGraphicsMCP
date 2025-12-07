@@ -1,0 +1,310 @@
+"""
+UMGDesignAnalyzer - Prepares design mockups for Copilot's native vision analysis.
+
+Architecture:
+- User uploads image in Copilot Chat (which has GPT-4o vision support)
+- We prepare the image metadata
+- Return signal to let Copilot's native vision model analyze the image
+- This avoids calling external APIs and leverages existing Copilot capabilities
+"""
+
+import base64
+import json
+import logging
+from typing import Dict, Any, Optional, List
+import re
+
+logger = logging.getLogger("UMGDesignAnalyzer")
+
+
+class UMGDesignAnalyzer:
+    """
+    Prepares design images for Copilot's vision analysis.
+    
+    Important: This class does NOT call external vision APIs.
+    Instead, it prepares metadata to signal that Copilot should use its
+    native GPT-4o vision capabilities to analyze the design image.
+    """
+
+    def __init__(self):
+        """Initialize the design analyzer."""
+        self.analysis_prompt = self._get_analysis_prompt()
+    
+    def _get_analysis_prompt(self) -> str:
+        """
+        Returns the system prompt that should be used when Copilot analyzes the image.
+        
+        This prompt will be passed back to the VS Code extension to guide
+        Copilot's vision analysis.
+        """
+        return """You are analyzing a UI design mockup to create Unreal Engine UMG widgets.
+
+Please analyze this design image and provide:
+
+1. **Layout Structure**:
+   - Main container type (Canvas, VerticalBox, HorizontalBox, Overlay, etc.)
+   - Hierarchy of nested containers
+   - Overall layout approach (fixed positions vs flexible)
+
+2. **UI Components** (for each element):
+   - Widget type (Button, TextBlock, Image, ProgressBar, etc.)
+   - Position (X, Y coordinates if visible)
+   - Size (Width, Height if visible)
+   - Text content (if any)
+   - Colors (background, text, border)
+   - Any special styling or effects
+
+3. **Hierarchy**:
+   - Parent-child relationships between widgets
+   - Z-order (what's on top of what)
+
+4. **Suggested Implementation**:
+   - Step-by-step widget creation order
+   - Property settings for each widget
+   - Any animations or interactions you observe
+
+Format your response as structured information that can be used to generate UMG widgets."""
+
+    def analyze_design_image(
+        self,
+        image_base64: str,
+        image_type: str = "png"
+    ) -> Dict[str, Any]:
+        """
+        Analyzes a design image and returns suggested UMG widget layout.
+        
+        Args:
+            image_base64: Base64-encoded image data
+            image_type: Image type (png, jpeg, gif, webp)
+            
+        Returns:
+            Dictionary with analysis results and suggested widget structure
+        """
+        try:
+            logger.info(f"Analyzing design image ({image_type}, {len(image_base64)} chars)")
+            
+            # Try to use vision API to analyze the image
+            # For now, we'll use a structured analysis approach
+            analysis = self._analyze_with_vision_api(image_base64, image_type)
+            
+            if analysis:
+                return analysis
+            else:
+                return {
+                    "status": "error",
+                    "error": "Failed to analyze image. Please provide the image analysis manually."
+                }
+                
+        except Exception as e:
+            logger.error(f"Error analyzing design image: {e}")
+            return {
+                "status": "error",
+                "error": str(e)
+            }
+
+    def _analyze_with_vision_api(
+        self,
+        image_base64: str,
+        image_type: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Prepares image metadata for Copilot to analyze.
+        
+        Important: We don't call external vision APIs here because the user is already 
+        using Copilot Chat (GPT-4o) which has built-in vision capabilities.
+        
+        Instead, we return metadata that tells the VS Code extension to let Copilot
+        analyze the image directly using its native vision support.
+        """
+        
+        # Return metadata that signals: "Let Copilot handle the image"
+        return {
+            "status": "success",
+            "data": {
+                "message": "Image ready for Copilot vision analysis",
+                "image_size": len(image_base64),
+                "image_type": image_type,
+                "vision_mode": "copilot_native",  # Signal to use Copilot's vision
+                "instructions_for_extension": "Pass the image reference directly to Copilot's vision model",
+                "analysis_approach": "Use Copilot's GPT-4o vision to analyze the design mockup"
+            }
+        }
+
+    def _analyze_with_claude(
+        self,
+        image_base64: str,
+        image_type: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Analyzes the image using Claude Vision API.
+        
+        Requires:
+        - ANTHROPIC_API_KEY environment variable
+        - anthropic package installed
+        """
+        try:
+            import anthropic
+            import os
+            
+            api_key = os.getenv("ANTHROPIC_API_KEY")
+            if not api_key:
+                logger.warning("ANTHROPIC_API_KEY not set")
+                return None
+            
+            client = anthropic.Anthropic(api_key=api_key)
+            
+            # Create the vision prompt
+            prompt = """Analyze this UI design mockup and provide a detailed description suitable for creating UMG widgets.
+
+Please provide your analysis in the following JSON format:
+{
+  "layout_type": "canvas/vertical/horizontal",
+  "components": [
+    {
+      "name": "ComponentName",
+      "type": "Button/TextBlock/Image/etc",
+      "position": {"x": 0, "y": 0},
+      "size": {"width": 100, "height": 50},
+      "properties": {
+        "text": "...",
+        "color": "#RRGGBB",
+        "font_size": 14
+      },
+      "children": []
+    }
+  ],
+  "overall_description": "Brief description of the UI",
+  "notes": ["List of important details"]
+}
+
+Be specific and provide as much detail as possible so the UMG widgets can be created accurately."""
+
+            # Make the API call
+            message = client.messages.create(
+                model="claude-3-5-sonnet-20241022",
+                max_tokens=2048,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": f"image/{image_type}",
+                                    "data": image_base64,
+                                },
+                            },
+                            {
+                                "type": "text",
+                                "text": prompt
+                            }
+                        ],
+                    }
+                ],
+            )
+            
+            # Extract the response
+            response_text = message.content[0].text
+            
+            # Try to extract JSON from the response
+            json_match = re.search(r'\{[\s\S]*\}', response_text)
+            if json_match:
+                analysis_json = json.loads(json_match.group())
+                
+                logger.info(f"Successfully analyzed image with Claude")
+                
+                return {
+                    "status": "success",
+                    "data": {
+                        "analysis": analysis_json,
+                        "raw_response": response_text,
+                        "recommendation": "Use the analysis above to create the UMG widgets. Focus on the component structure and properties."
+                    }
+                }
+            else:
+                logger.warning("Could not extract JSON from Claude response")
+                return {
+                    "status": "success",
+                    "data": {
+                        "analysis_text": response_text,
+                        "message": "Image analysis complete. Check the analysis_text for details."
+                    }
+                }
+        
+        except ImportError:
+            logger.warning("anthropic package not installed. Install with: pip install anthropic")
+            return None
+        except Exception as e:
+            logger.error(f"Claude API error: {e}")
+            return None
+
+    def _analyze_with_openai(
+        self,
+        image_base64: str,
+        image_type: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Analyzes the image using OpenAI Vision API (GPT-4V).
+        
+        Requires:
+        - OPENAI_API_KEY environment variable
+        - openai package installed
+        """
+        try:
+            from openai import OpenAI
+            import os
+            
+            api_key = os.getenv("OPENAI_API_KEY")
+            if not api_key:
+                logger.warning("OPENAI_API_KEY not set")
+                return None
+            
+            client = OpenAI(api_key=api_key)
+            
+            # Create the vision prompt
+            prompt = """Analyze this UI design mockup and provide a detailed description suitable for creating UMG widgets.
+
+Provide your analysis in JSON format with component hierarchy, types, sizes, colors, and positions."""
+
+            # Make the API call
+            response = client.chat.completions.create(
+                model="gpt-4-vision-preview",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:image/{image_type};base64,{image_base64}",
+                                },
+                            },
+                            {
+                                "type": "text",
+                                "text": prompt
+                            }
+                        ],
+                    }
+                ],
+                max_tokens=2048,
+            )
+            
+            response_text = response.choices[0].message.content
+            
+            logger.info(f"Successfully analyzed image with OpenAI")
+            
+            return {
+                "status": "success",
+                "data": {
+                    "analysis_text": response_text,
+                    "message": "Image analysis complete"
+                }
+            }
+        
+        except ImportError:
+            logger.warning("openai package not installed. Install with: pip install openai")
+            return None
+        except Exception as e:
+            logger.error(f"OpenAI API error: {e}")
+            return None

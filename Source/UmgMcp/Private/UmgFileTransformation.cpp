@@ -469,10 +469,25 @@ static UWidget* CreateWidgetFromJson(const TSharedPtr<FJsonObject>& WidgetJson, 
         return nullptr;
     }
 
+    // Try to get widget_class and widget_name (UE format), fallback to type and name (AI format)
     FString WidgetClassPath, WidgetName;
-    if (!WidgetJson->TryGetStringField(TEXT("widget_class"), WidgetClassPath) || !WidgetJson->TryGetStringField(TEXT("widget_name"), WidgetName))
+    
+    // Try widget_class first, fallback to type
+    if (!WidgetJson->TryGetStringField(TEXT("widget_class"), WidgetClassPath))
     {
-        UE_LOG(LogUmgMcp, Error, TEXT("CreateWidgetFromJson: JSON is missing widget_class or widget_name."));
+        WidgetJson->TryGetStringField(TEXT("type"), WidgetClassPath);
+    }
+    
+    // Try widget_name first, fallback to name
+    if (!WidgetJson->TryGetStringField(TEXT("widget_name"), WidgetName))
+    {
+        WidgetJson->TryGetStringField(TEXT("name"), WidgetName);
+    }
+    
+    // Check if we got both fields
+    if (WidgetClassPath.IsEmpty() || WidgetName.IsEmpty())
+    {
+        UE_LOG(LogUmgMcp, Error, TEXT("CreateWidgetFromJson: JSON is missing widget_class/type or widget_name/name."));
         return nullptr;
     }
 

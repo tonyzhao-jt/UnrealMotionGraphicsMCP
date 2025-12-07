@@ -28,3 +28,10 @@ class UMGAttention:
         This allows programmatically setting the active UMG context.
         """
         return self.client.send_command("set_target_umg_asset", {"asset_path": asset_path})
+
+    def reset_target_umg_asset(self) -> Dict[str, Any]:
+        """
+        Clears the current target UMG asset, forcing re-detection on the next query.
+        This is useful when switching between different UMG assets.
+        """
+        return self.client.send_command("reset_target_umg_asset", {})

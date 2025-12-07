@@ -67,6 +67,13 @@ TSharedPtr<FJsonObject> FUmgMcpAttentionCommands::HandleCommand(const FString& C
             Response->SetStringField(TEXT("message"), TEXT("Missing 'asset_path' parameter for set_target_umg_asset."));
         }
     }
+    else if (Command == TEXT("reset_target_umg_asset"))
+    {
+        // Clear the target to force re-detection on next query
+        AttentionSubsystem->SetTargetUmgAsset(TEXT(""));
+        Response->SetStringField(TEXT("status"), TEXT("success"));
+        Response->SetStringField(TEXT("message"), TEXT("Target cleared. Next query will auto-detect the current UMG editor."));
+    }
 	else
 	{
 		Response->SetStringField(TEXT("message"), TEXT("Unknown attention command"));

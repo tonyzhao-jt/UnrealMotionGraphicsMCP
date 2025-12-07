@@ -222,7 +222,8 @@ FString UUmgMcpBridge::ExecuteCommand(const FString& CommandType, const TSharedP
             else if (CommandType == TEXT("get_last_edited_umg_asset") ||
                      CommandType == TEXT("get_recently_edited_umg_assets") ||
                      CommandType == TEXT("get_target_umg_asset") ||
-                     CommandType == TEXT("set_target_umg_asset"))
+                     CommandType == TEXT("set_target_umg_asset") ||
+                     CommandType == TEXT("reset_target_umg_asset"))
             {
                 ResultJson = AttentionCommands->HandleCommand(CommandType, Params);
             }

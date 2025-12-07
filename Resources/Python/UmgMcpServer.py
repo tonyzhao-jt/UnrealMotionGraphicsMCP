@@ -57,19 +57,19 @@ class UnrealConnection:
             
             logger.info(f"Connecting to Unreal at {UNREAL_HOST}:{UNREAL_PORT}...")
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(30)  # 30 second timeout
+            self.socket.settimeout(5)  # 5 second timeout for connect
             
-            # Set socket options for better stability
+            # Set socket options for better stability and performance
             self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             
-            # Set larger buffer sizes
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            # Set larger buffer sizes for large responses
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)  # 128KB
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)  # 128KB
             
             self.socket.connect((UNREAL_HOST, UNREAL_PORT))
             self.connected = True
-            logger.info("Connected to Unreal Engine")
+            logger.info("Successfully connected to Unreal Engine")
             return True
             
         except Exception as e:
@@ -90,47 +90,82 @@ class UnrealConnection:
     def receive_full_response(self, sock, buffer_size=4096) -> bytes:
         """Receive a complete response from Unreal, handling chunked data."""
         chunks = []
-        sock.settimeout(30)  # 30 second timeout
+        sock.settimeout(30)  # 30 second timeout for individual recv calls (increased for large responses)
+        consecutive_timeouts = 0
+        max_consecutive_timeouts = 3
+        
         try:
             while True:
-                chunk = sock.recv(buffer_size)
+                try:
+                    chunk = sock.recv(buffer_size)
+                    consecutive_timeouts = 0  # Reset timeout counter on successful recv
+                except socket.timeout:
+                    consecutive_timeouts += 1
+                    # Only break if we've had multiple timeouts in a row with existing data
+                    if chunks and consecutive_timeouts >= max_consecutive_timeouts:
+                        logger.warning(f"Socket timeout during recv after {consecutive_timeouts} attempts, attempting to use partial data")
+                        break
+                    if not chunks and consecutive_timeouts >= max_consecutive_timeouts:
+                        raise Exception("Timeout receiving Unreal response - no data received")
+                    # If we have data, wait a bit more
+                    if chunks:
+                        logger.debug(f"Timeout #{consecutive_timeouts}, have {len(b''.join(chunks))} bytes, waiting...")
+                        continue
+                    raise Exception("Timeout receiving Unreal response - no data received")
+                
                 if not chunk:
+                    # Connection closed by Unreal
                     if not chunks:
                         raise Exception("Connection closed before receiving data")
+                    logger.info("Connection closed by Unreal after receiving data")
                     break
+                
                 chunks.append(chunk)
                 
                 # Process the data received so far
                 data = b''.join(chunks)
-                decoded_data = data.decode('utf-8')
+                
+                # Check if data ends with newline (Unreal's terminator)
+                if data.endswith(b'\n'):
+                    logger.info(f"Received complete response with newline terminator ({len(data)} bytes)")
+                    return data
                 
                 # Try to parse as JSON to check if complete
                 try:
+                    decoded_data = data.decode('utf-8').strip()
                     json.loads(decoded_data)
-                    logger.info(f"Received complete response ({len(data)} bytes)")
+                    logger.info(f"Received complete JSON response ({len(data)} bytes)")
                     return data
                 except json.JSONDecodeError:
                     # Not complete JSON yet, continue reading
-                    logger.debug(f"Received partial response, waiting for more data...")
+                    logger.debug(f"Received partial response ({len(data)} bytes), waiting for more data...")
+                    continue
+                except UnicodeDecodeError:
+                    # Still receiving data
+                    logger.debug(f"Received partial binary data ({len(data)} bytes)")
                     continue
                 except Exception as e:
                     logger.warning(f"Error processing response chunk: {str(e)}")
                     continue
-        except socket.timeout:
-            logger.warning("Socket timeout during receive")
+                    
+        except Exception as e:
             if chunks:
                 # If we have some data already, try to use it
                 data = b''.join(chunks)
                 try:
-                    json.loads(data.decode('utf-8'))
-                    logger.info(f"Using partial response after timeout ({len(data)} bytes)")
+                    decoded_data = data.decode('utf-8').strip()
+                    json.loads(decoded_data)
+                    logger.warning(f"Using data after error ({len(data)} bytes): {str(e)}")
                     return data
                 except:
                     pass
-            raise Exception("Timeout receiving Unreal response")
-        except Exception as e:
-            logger.error(f"Error during receive: {str(e)}")
+            logger.error(f"Error during receive with no valid data: {str(e)}")
             raise
+        
+        # Return whatever we have
+        if chunks:
+            return b''.join(chunks)
+        raise Exception("No data received from Unreal")
     
     def send_command(self, command: str, params: Dict[str, Any] = None) -> Optional[Dict[str, Any]]:
         """Send a command to Unreal Engine and get the response."""
@@ -156,17 +191,48 @@ class UnrealConnection:
             }
             
             # Send with custom delimiter for robust server-side reading
-            # We use 'UmgMcp' as a safe delimiter to avoid collisions with content
-            command_json = json.dumps(command_obj) + "UmgMcp"
-            logger.debug(f"Sending command: {command_json.strip()}")
+            # Must match the delimiter in C++ MCPServerRunnable.cpp: __MCP_END__
+            command_json = json.dumps(command_obj) + "__MCP_END__"
+            logger.info(f"Sending command: {command}")
+            logger.debug(f"Full command payload: {command_json.strip()}")
             self.socket.sendall(command_json.encode('utf-8'))
+            
+            # Flush the socket to ensure data is sent immediately
+            try:
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except:
+                pass
+            
+            logger.info("Command sent, waiting for response...")
             
             # Read response using improved handler
             response_data = self.receive_full_response(self.socket)
-            response = json.loads(response_data.decode('utf-8'))
+            
+            # Clean up response data (remove trailing newlines)
+            response_text = response_data.decode('utf-8').strip()
+            logger.info(f"Raw response ({len(response_text)} chars): {response_text[:500]}...")
+            
+            try:
+                response = json.loads(response_text)
+            except json.JSONDecodeError as e:
+                logger.error(f"JSON decode error: {e}")
+                logger.error(f"Error at position {e.pos}: {response_text[max(0, e.pos-50):e.pos+50]}")
+                logger.error(f"Full response text:\n{response_text}")
+                return {
+                    "status": "error",
+                    "error": f"JSON parsing failed: {str(e)}"
+                }
             
             # Log complete response for debugging
-            logger.info(f"Complete response from Unreal: {response}")
+            logger.info(f"Parsed response from Unreal: {json.dumps(response, indent=2)}")
+            
+            # Handle the double-nested response structure from UmgMcpBridge
+            # UE sends: {"status": "success", "result": {"status": "success", "data": {...}}}
+            # We want to unwrap this to just return the inner result
+            if response.get("status") == "success" and "result" in response:
+                inner_result = response["result"]
+                logger.info("Unwrapping double-nested success response")
+                response = inner_result
             
             # Check for both error formats: {"status": "error", ...} and {"success": false, ...}
             if response.get("status") == "error":
@@ -214,6 +280,7 @@ class ContextManager:
     """Manages the 'attention' context for the AI."""
     def __init__(self):
         self._target_asset_path: Optional[str] = None
+        self._cache: Dict[str, Any] = {}
 
     def set_target(self, asset_path: str):
         self._target_asset_path = asset_path
@@ -225,9 +292,92 @@ class ContextManager:
     def clear_target(self):
         self._target_asset_path = None
         logger.info("Context cleared")
+    
+    def invalidate_cache(self):
+        """Invalidate cached data when UMG assets are modified."""
+        self._cache.clear()
+        logger.debug("Cache invalidated")
 
 # Global Context Manager Instance
 context_manager = ContextManager()
+
+def _safe_invalidate_cache():
+    """Safely invalidate the cache with proper error handling and logging."""
+    try:
+        if not hasattr(context_manager, 'invalidate_cache'):
+            logger.error(f"context_manager missing invalidate_cache method. Available methods: {[m for m in dir(context_manager) if not m.startswith('_')]}")
+            return False
+        if not callable(getattr(context_manager, 'invalidate_cache')):
+            logger.error("invalidate_cache is not callable")
+            return False
+        context_manager.invalidate_cache()
+        logger.debug("Cache invalidated successfully")
+        return True
+    except Exception as e:
+        logger.error(f"Error invalidating cache: {type(e).__name__}: {e}")
+        return False
+
+def _convert_json_format(node: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Converts JSON widget format from AI-friendly (name/type) to UE-native (widget_name/widget_class).
+    
+    Handles both formats:
+    - Input: {"name": "Button1", "type": "/Script/UMG.Button", "children": [...]}
+    - Output: {"widget_name": "Button1", "widget_class": "/Script/UMG.Button", "children": [...]}
+    
+    Also keeps backward compatibility with already-converted format.
+    """
+    if not isinstance(node, dict):
+        logger.debug(f"[_convert_json_format] Node is not dict, skipping: {type(node)}")
+        return node
+    
+    # Create converted node
+    converted = {}
+    
+    # Convert name → widget_name (or keep widget_name if already present)
+    if 'name' in node:
+        converted['widget_name'] = node['name']
+        logger.debug(f"[_convert_json_format] Converted 'name' → 'widget_name': {node['name']}")
+    elif 'widget_name' in node:
+        converted['widget_name'] = node['widget_name']
+        logger.debug(f"[_convert_json_format] Using existing 'widget_name': {node['widget_name']}")
+    
+    # Convert type → widget_class (or keep widget_class if already present)
+    if 'type' in node:
+        converted['widget_class'] = node['type']
+        logger.debug(f"[_convert_json_format] Converted 'type' → 'widget_class': {node['type']}")
+    elif 'widget_class' in node:
+        converted['widget_class'] = node['widget_class']
+        logger.debug(f"[_convert_json_format] Using existing 'widget_class': {node['widget_class']}")
+    
+    # Copy properties as-is
+    if 'properties' in node:
+        converted['properties'] = node['properties']
+        logger.debug(f"[_convert_json_format] Copied properties: {list(node['properties'].keys())}")
+    else:
+        converted['properties'] = {}
+        logger.debug(f"[_convert_json_format] Added empty properties")
+    
+    # Recursively convert children (always include, even if empty)
+    if 'children' in node:
+        if isinstance(node['children'], list):
+            logger.debug(f"[_convert_json_format] Converting {len(node['children'])} children...")
+            converted['children'] = [_convert_json_format(child) for child in node['children']]
+        else:
+            converted['children'] = node['children']
+            logger.warning(f"[_convert_json_format] 'children' is not a list: {type(node['children'])}")
+    else:
+        converted['children'] = []
+        logger.debug(f"[_convert_json_format] Added empty children array")
+    
+    # Copy any other fields that might be present
+    for key in node:
+        if key not in ['name', 'type', 'properties', 'children', 'widget_name', 'widget_class']:
+            converted[key] = node[key]
+            logger.debug(f"[_convert_json_format] Copied extra field: {key}")
+    
+    logger.debug(f"[_convert_json_format] Converted widget: {converted.get('widget_name', 'unknown')} ({converted.get('widget_class', 'unknown')})")
+    return converted
 
 # Global connection state
 _unreal_connection: UnrealConnection = None
@@ -363,6 +513,17 @@ def set_target_umg_asset(asset_path: str) -> Dict[str, Any]:
     umg_attention_client = UMGAttention.UMGAttention(conn)
     return umg_attention_client.set_target_umg_asset(asset_path)
 
+@mcp.tool()
+def reset_target_umg_asset() -> Dict[str, Any]:
+    """
+    Clears the current target UMG asset. The next query will automatically detect the currently open UMG editor in Unreal Engine.
+    Use this when you want to switch to a different UMG asset that the user has opened.
+    """
+    context_manager.set_target(None) # Clear local context
+    conn = get_unreal_connection()
+    umg_attention_client = UMGAttention.UMGAttention(conn)
+    return umg_attention_client.reset_target_umg_asset()
+
 # =============================================================================
 #  Category: Sensing
 # =============================================================================
@@ -435,7 +596,30 @@ def check_widget_overlap(widget_names: Optional[List[str]] = None) -> Dict[str, 
 def create_widget(parent_name: str, widget_type: str, new_widget_name: str) -> Dict[str, Any]:
     """
     Creates a new widget and attaches it to a parent.
-    AI HINT: If 'asset_path' is omitted, it uses the globally targeted asset. Use 'get_creatable_widget_types' for 'widget_type'.
+    
+    CRITICAL: widget_type MUST be in full UMG class path format:
+    - "/Script/UMG.Button" (NOT just "Button")
+    - "/Script/UMG.TextBlock" (NOT just "TextBlock")
+    - "/Script/UMG.VerticalBox", "/Script/UMG.HorizontalBox", etc.
+    
+    Common widget types:
+    - /Script/UMG.Button
+    - /Script/UMG.TextBlock
+    - /Script/UMG.Image
+    - /Script/UMG.CanvasPanel
+    - /Script/UMG.VerticalBox
+    - /Script/UMG.HorizontalBox
+    - /Script/UMG.Border
+    - /Script/UMG.Overlay
+    - /Script/UMG.EditableTextBox
+    - /Script/UMG.ProgressBar
+    
+    parent_name: Name of the parent widget (must already exist in the widget tree)
+    widget_type: Full UMG class path (e.g., "/Script/UMG.Button")
+    new_widget_name: Name for the new widget
+    
+    AI HINT: If 'asset_path' is omitted, it uses the globally targeted asset. 
+    Always check widget tree first to ensure parent exists before creating children.
     """
     conn = get_unreal_connection()
     
@@ -458,7 +642,7 @@ def create_widget(parent_name: str, widget_type: str, new_widget_name: str) -> D
     
     # Invalidate Cache on Modification
     if result.get("status") == "success":
-        context_manager.invalidate_cache()
+        _safe_invalidate_cache()
         
     return result
 
@@ -542,16 +726,26 @@ def apply_layout(layout_content: str) -> Dict[str, Any]:
     """
     "Design the UI" - Applies a layout definition to a UMG asset.
     
-    **Smart Format Detection**:
+    **Smart Format Detection and Conversion**:
     - If content starts with `<`: Treated as **HTML/XML**.
     - If content starts with `{`: Treated as **JSON**.
+    
+    **JSON Format Support**:
+    - Accepts both "name"/"type" format (AI-friendly) and "widget_name"/"widget_class" format (UE-native)
+    - Automatically converts "name"/"type" to "widget_name"/"widget_class" for UE compatibility
     
     Args:
         layout_content: The HTML or JSON string defining the widget tree.
     """
+    logger.info("=" * 80)
+    logger.info("[apply_layout] Starting widget layout application")
+    logger.info(f"[apply_layout] Content length: {len(layout_content)} chars")
+    logger.info(f"[apply_layout] Content preview: {layout_content[:100]}...")
+    
     # 1. Determine Format
     content = layout_content.strip()
     is_html = content.startswith("<")
+    logger.info(f"[apply_layout] Format detected: {'HTML' if is_html else 'JSON'}")
     
     # 2. Parse if HTML
     json_data = None
@@ -559,36 +753,77 @@ def apply_layout(layout_content: str) -> Dict[str, Any]:
         try:
             parser = UMGHTMLParser.UMGHTMLParser()
             json_data = parser.parse(content)
+            logger.info("[apply_layout] HTML parsing successful")
         except Exception as e:
+            logger.error(f"[apply_layout] HTML parsing failed: {str(e)}")
             return {"status": "error", "error": f"HTML Parsing Failed: {str(e)}"}
     else:
         try:
             json_data = json.loads(content)
+            logger.info(f"[apply_layout] JSON parsing successful. Root keys: {list(json_data.keys())}")
+            logger.debug(f"[apply_layout] Full JSON: {json.dumps(json_data, indent=2)}")
         except json.JSONDecodeError as e:
-             return {"status": "error", "error": f"JSON Parsing Failed: {str(e)}"}
+            logger.error(f"[apply_layout] JSON parsing failed: {str(e)}")
+            return {"status": "error", "error": f"JSON Parsing Failed: {str(e)}"}
+    
+    # 3. Convert JSON format if needed (name/type → widget_name/widget_class)
+    logger.info("[apply_layout] Checking if format conversion is needed...")
+    
+    # Check original format
+    if isinstance(json_data, dict):
+        has_name = 'name' in json_data
+        has_type = 'type' in json_data
+        has_widget_name = 'widget_name' in json_data
+        has_widget_class = 'widget_class' in json_data
+        
+        logger.info(f"[apply_layout] Original format - name: {has_name}, type: {has_type}, widget_name: {has_widget_name}, widget_class: {has_widget_class}")
+        
+        if has_name or has_type:
+            logger.info("[apply_layout] Converting from AI format (name/type) to UE format (widget_name/widget_class)...")
+            json_data = _convert_json_format(json_data)
+            logger.info(f"[apply_layout] Conversion complete. New root keys: {list(json_data.keys())}")
+            logger.debug(f"[apply_layout] Converted JSON: {json.dumps(json_data, indent=2)}")
+        else:
+            logger.info("[apply_layout] JSON already in UE format or custom format, skipping conversion")
 
-    # 3. Apply
+    # 4. Apply
+    logger.info("[apply_layout] Connecting to Unreal Engine...")
     conn = get_unreal_connection()
     
     # Resolve Path
     final_path = context_manager.get_target()
+    logger.info(f"[apply_layout] Current context target: {final_path}")
+    
     if not final_path:
+        logger.info("[apply_layout] No target set, attempting to get from Unreal...")
         # Try to get currently open asset from Unreal
         resp = conn.send_command("get_target_umg_asset")
         if resp.get("status") == "success":
             data = resp.get("result", {}).get("data", {})
             if data:
                 final_path = data.get("asset_path")
+                logger.info(f"[apply_layout] Retrieved asset from UE: {final_path}")
                 if final_path:
                     context_manager.set_target(final_path)
     
     if not final_path:
+        logger.error("[apply_layout] No target UMG asset set. Use 'set_target_umg_asset' first.")
         return {"status": "error", "error": "No target UMG asset set. Use 'set_target_umg_asset' first."}
     
-    logger.info(f"Resolved target asset path: {final_path}")
+    logger.info(f"[apply_layout] Resolved target asset path: {final_path}")
+    logger.info(f"[apply_layout] Applying JSON to UMG asset...")
     
     umg_trans_client = UMGFileTransformation.UMGFileTransformation(conn)
-    return umg_trans_client.apply_json_to_umg(final_path, json_data)
+    result = umg_trans_client.apply_json_to_umg(final_path, json_data)
+    
+    logger.info(f"[apply_layout] Result status: {result.get('status')}")
+    if result.get("status") != "success":
+        logger.error(f"[apply_layout] Error: {result.get('error') or result.get('result', {}).get('error')}")
+    else:
+        logger.info("[apply_layout] Widget layout applied successfully!")
+    
+    logger.info("=" * 80)
+    return result
 
 # Deprecated: Kept for backward compatibility
 @mcp.tool()

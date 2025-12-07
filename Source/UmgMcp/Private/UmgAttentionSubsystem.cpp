@@ -127,13 +127,33 @@ FString UUmgAttentionSubsystem::GetTargetUmgAsset() const
         return AttentionTargetAssetPath;
     }
     
-    // NEW: Check currently open UMG editors
+    // NEW: Check currently open UMG editors and prioritize the most recently edited one
     if (GEditor)
     {
         UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
         if (AssetEditorSubsystem)
         {
             TArray<UObject*> EditedAssets = AssetEditorSubsystem->GetAllEditedAssets();
+            
+            // First, try to find an asset that matches our history (most recently edited)
+            for (const FString& HistoryPath : UmgAssetHistory)
+            {
+                for (UObject* Asset : EditedAssets)
+                {
+                    if (UWidgetBlueprint* WidgetBP = Cast<UWidgetBlueprint>(Asset))
+                    {
+                        FString AssetPath = WidgetBP->GetPathName();
+                        if (AssetPath == HistoryPath)
+                        {
+                            UE_LOG(LogUmgAttention, Log, TEXT("Found most recently edited open UMG: %s"), *AssetPath);
+                            MutableThis->CachedTargetWidgetBlueprint = WidgetBP;
+                            return AssetPath;
+                        }
+                    }
+                }
+            }
+            
+            // If no match in history, return the first open UMG editor
             for (UObject* Asset : EditedAssets)
             {
                 if (UWidgetBlueprint* WidgetBP = Cast<UWidgetBlueprint>(Asset))
@@ -141,10 +161,11 @@ FString UUmgAttentionSubsystem::GetTargetUmgAsset() const
                     FString AssetPath = WidgetBP->GetPathName();
                     UE_LOG(LogUmgAttention, Log, TEXT("Found currently open UMG editor: %s"), *AssetPath);
                     
-                    // Update our cache
+                    // Update our cache and history
                     MutableThis->CachedTargetWidgetBlueprint = WidgetBP;
+                    MutableThis->UmgAssetHistory.Remove(AssetPath);
+                    MutableThis->UmgAssetHistory.Insert(AssetPath, 0);
                     
-                    // Return the first found UMG asset
                     return AssetPath;
                 }
             }
