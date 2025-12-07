@@ -32,6 +32,25 @@ DerivedDataCache/
 
 # Python generated files
 __pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
 
 # Configuration files (if not meant to be tracked)
 Config/
+
+# Editor and IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
