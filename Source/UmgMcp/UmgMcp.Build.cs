@@ -38,7 +38,10 @@ public class UmgMcp : ModuleRules
 				"DeveloperSettings",
 				"PhysicsCore",
 				"UnrealEd",
-				"UMG" // Add this line
+				"UMG", // Add this line
+				"UMGEditor", // For UWidgetBlueprint
+				"RenderCore", // For render targets
+				"RHI" // For ReadPixels
 			}
 		);
 		
@@ -54,7 +57,9 @@ public class UmgMcp : ModuleRules
 				"BlueprintGraph",
 				"Projects",
 				"AssetRegistry",
-				"UMGEditor" // Moved from PublicDependencyModuleNames
+				"ImageWrapper", // For PNG/JPG encoding
+				"ImageWriteQueue", // For FImageUtils
+				"UMGEditor" // For FWidgetRenderer
 			}
 		);
 		

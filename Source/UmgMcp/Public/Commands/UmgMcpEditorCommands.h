@@ -32,4 +32,9 @@ private:
 
     // Asset Registry
     TSharedPtr<FJsonObject> HandleRefreshAssetRegistry(const TSharedPtr<FJsonObject>& Params);
+
+    // Screenshot commands
+    TSharedPtr<FJsonObject> HandleTakeScreenshot(const TSharedPtr<FJsonObject>& Params);
+    TSharedPtr<FJsonObject> HandleTakeUMGScreenshot(const TSharedPtr<FJsonObject>& Params);
+    TSharedPtr<FJsonObject> HandleTakeCleanScreenshot(const TSharedPtr<FJsonObject>& Params);
 };

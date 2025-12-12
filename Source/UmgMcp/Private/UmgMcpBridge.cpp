@@ -247,13 +247,16 @@ FString UUmgMcpBridge::ExecuteCommand(const FString& CommandType, const TSharedP
             {
                 ResultJson = FileTransformationCommands->HandleCommand(CommandType, Params);
             }
-            // Editor Commands (Actors, Level, etc.)
+            // Editor Commands (Actors, Level, Screenshot, etc.)
             else if (CommandType == TEXT("get_actors_in_level") ||
                      CommandType == TEXT("find_actors_by_name") ||
                      CommandType == TEXT("spawn_actor") ||
                      CommandType == TEXT("delete_actor") ||
                      CommandType == TEXT("set_actor_transform") ||
-                     CommandType == TEXT("refresh_asset_registry"))
+                     CommandType == TEXT("refresh_asset_registry") ||
+                     CommandType == TEXT("take_screenshot") ||
+                     CommandType == TEXT("take_umg_screenshot") ||
+                     CommandType == TEXT("take_clean_screenshot"))
             {
                 ResultJson = EditorCommands->HandleCommand(CommandType, Params);
             }

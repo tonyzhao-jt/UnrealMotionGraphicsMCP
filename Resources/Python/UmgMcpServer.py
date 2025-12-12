@@ -125,28 +125,33 @@ class UnrealConnection:
                 # Process the data received so far
                 data = b''.join(chunks)
                 
-                # Check if data ends with newline (Unreal's terminator)
+                # Check if data ends with __MCP_END__ delimiter (matching Unreal's protocol)
+                if b'__MCP_END__' in data:
+                    logger.info(f"Received complete response with __MCP_END__ delimiter ({len(data)} bytes)")
+                    return data
+                
+                # Also check for legacy newline terminator for backwards compatibility
                 if data.endswith(b'\n'):
                     logger.info(f"Received complete response with newline terminator ({len(data)} bytes)")
                     return data
                 
-                # Try to parse as JSON to check if complete
-                try:
-                    decoded_data = data.decode('utf-8').strip()
-                    json.loads(decoded_data)
-                    logger.info(f"Received complete JSON response ({len(data)} bytes)")
-                    return data
-                except json.JSONDecodeError:
-                    # Not complete JSON yet, continue reading
-                    logger.debug(f"Received partial response ({len(data)} bytes), waiting for more data...")
-                    continue
-                except UnicodeDecodeError:
-                    # Still receiving data
-                    logger.debug(f"Received partial binary data ({len(data)} bytes)")
-                    continue
-                except Exception as e:
-                    logger.warning(f"Error processing response chunk: {str(e)}")
-                    continue
+                # If we have a lot of data and it looks like valid JSON, it might be complete
+                # (This handles cases where delimiter might be missing)
+                if len(data) > 100:
+                    try:
+                        decoded_data = data.decode('utf-8').strip()
+                        # Try removing __MCP_END__ if present
+                        if decoded_data.endswith('__MCP_END__'):
+                            decoded_data = decoded_data[:-len('__MCP_END__')]
+                        json.loads(decoded_data)
+                        logger.info(f"Received complete JSON response ({len(data)} bytes)")
+                        return data
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        # Not complete yet, continue reading
+                        pass
+                
+                # Log progress for debugging
+                logger.debug(f"Received partial response ({len(data)} bytes), waiting for more data...")
                     
         except Exception as e:
             if chunks:
@@ -208,8 +213,10 @@ class UnrealConnection:
             # Read response using improved handler
             response_data = self.receive_full_response(self.socket)
             
-            # Clean up response data (remove trailing newlines)
+            # Clean up response data (remove __MCP_END__ delimiter and trailing whitespace)
             response_text = response_data.decode('utf-8').strip()
+            if response_text.endswith('__MCP_END__'):
+                response_text = response_text[:-len('__MCP_END__')].strip()
             logger.info(f"Raw response ({len(response_text)} chars): {response_text[:500]}...")
             
             try:
@@ -324,6 +331,10 @@ def _convert_json_format(node: Dict[str, Any]) -> Dict[str, Any]:
     Handles both formats:
     - Input: {"name": "Button1", "type": "/Script/UMG.Button", "children": [...]}
     - Output: {"widget_name": "Button1", "widget_class": "/Script/UMG.Button", "children": [...]}
+    
+    Also handles layout properties (Position, Size, etc.) and moves them to Slot:
+    - Input: {"properties": {"Position": {...}, "Size": {...}, "Text": "..."}}
+    - Output: {"properties": {"Text": "...", "Slot": {"Position": {...}, "Size": {...}}}}
     
     Also keeps backward compatibility with already-converted format.
     """
@@ -761,7 +772,10 @@ def apply_layout(layout_content: str) -> Dict[str, Any]:
         try:
             json_data = json.loads(content)
             logger.info(f"[apply_layout] JSON parsing successful. Root keys: {list(json_data.keys())}")
-            logger.debug(f"[apply_layout] Full JSON: {json.dumps(json_data, indent=2)}")
+            logger.info("=" * 80)
+            logger.info("[apply_layout] ORIGINAL INPUT JSON:")
+            logger.info(json.dumps(json_data, indent=2, ensure_ascii=False))
+            logger.info("=" * 80)
         except json.JSONDecodeError as e:
             logger.error(f"[apply_layout] JSON parsing failed: {str(e)}")
             return {"status": "error", "error": f"JSON Parsing Failed: {str(e)}"}
@@ -782,7 +796,10 @@ def apply_layout(layout_content: str) -> Dict[str, Any]:
             logger.info("[apply_layout] Converting from AI format (name/type) to UE format (widget_name/widget_class)...")
             json_data = _convert_json_format(json_data)
             logger.info(f"[apply_layout] Conversion complete. New root keys: {list(json_data.keys())}")
-            logger.debug(f"[apply_layout] Converted JSON: {json.dumps(json_data, indent=2)}")
+            logger.info("=" * 80)
+            logger.info("[apply_layout] CONVERTED JSON (after name/type → widget_name/widget_class):")
+            logger.info(json.dumps(json_data, indent=2, ensure_ascii=False))
+            logger.info("=" * 80)
         else:
             logger.info("[apply_layout] JSON already in UE format or custom format, skipping conversion")
 
@@ -812,6 +829,12 @@ def apply_layout(layout_content: str) -> Dict[str, Any]:
     
     logger.info(f"[apply_layout] Resolved target asset path: {final_path}")
     logger.info(f"[apply_layout] Applying JSON to UMG asset...")
+    
+    # Log the complete JSON that will be sent to Unreal Engine
+    logger.info("=" * 80)
+    logger.info("[apply_layout] FINAL JSON TO BE APPLIED:")
+    logger.info(json.dumps(json_data, indent=2, ensure_ascii=False))
+    logger.info("=" * 80)
     
     umg_trans_client = UMGFileTransformation.UMGFileTransformation(conn)
     result = umg_trans_client.apply_json_to_umg(final_path, json_data)

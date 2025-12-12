@@ -219,14 +219,31 @@ void FMCPServerRunnable::ProcessMessage(TSharedPtr<FSocket> Client, const FStrin
     // Execute command
     FString Response = Bridge->ExecuteCommand(CommandType, Params);
     
-    // Send response with newline terminator
-    Response += TEXT("\n");
-    int32 BytesSent = 0;
+    // Send response with __MCP_END__ delimiter (matching the receive logic)
+    Response += TEXT("__MCP_END__");
     
-    UE_LOG(LogTemp, Display, TEXT("MCPServerRunnable: Sending response: %s"), *Response);
+    // Convert to UTF-8 and get actual byte count
+    FTCHARToUTF8 Converter(*Response);
+    const uint8* DataToSend = (const uint8*)Converter.Get();
+    int32 DataSize = Converter.Length();
     
-    if (!Client->Send((uint8*)TCHAR_TO_UTF8(*Response), Response.Len(), BytesSent))
+    UE_LOG(LogTemp, Display, TEXT("MCPServerRunnable: Sending response (%d chars, %d bytes)"), Response.Len(), DataSize);
+    
+    // Send all data (may require multiple calls)
+    int32 TotalBytesSent = 0;
+    while (TotalBytesSent < DataSize)
     {
-        UE_LOG(LogTemp, Error, TEXT("MCPServerRunnable: Failed to send response"));
+        int32 BytesSent = 0;
+        if (!Client->Send(DataToSend + TotalBytesSent, DataSize - TotalBytesSent, BytesSent))
+        {
+            UE_LOG(LogTemp, Error, TEXT("MCPServerRunnable: Failed to send response (sent %d/%d bytes)"), TotalBytesSent, DataSize);
+            break;
+        }
+        TotalBytesSent += BytesSent;
+    }
+    
+    if (TotalBytesSent == DataSize)
+    {
+        UE_LOG(LogTemp, Display, TEXT("MCPServerRunnable: Response sent successfully (%d bytes)"), TotalBytesSent);
     }
 } 

@@ -115,6 +115,66 @@ TSharedPtr<FJsonObject> FUmgMcpWidgetCommands::HandleCommand(const FString& Comm
             Response->SetStringField(TEXT("error"), TEXT("Missing 'widget_type' parameter."));
         }
     }
+    else if (Command == TEXT("get_layout_data"))
+    {
+        UUmgGetSubsystem* GetSubsystem = GEditor->GetEditorSubsystem<UUmgGetSubsystem>();
+        
+        // Parse resolution parameters (optional, defaults to 1920x1080)
+        int32 ResolutionWidth = 1920;
+        int32 ResolutionHeight = 1080;
+        
+        const TSharedPtr<FJsonObject>* ResolutionObject;
+        if (Params->TryGetObjectField(TEXT("resolution"), ResolutionObject))
+        {
+            (*ResolutionObject)->TryGetNumberField(TEXT("width"), ResolutionWidth);
+            (*ResolutionObject)->TryGetNumberField(TEXT("height"), ResolutionHeight);
+        }
+        
+        FString LayoutDataJsonString = GetSubsystem->GetLayoutData(TargetBlueprint, ResolutionWidth, ResolutionHeight);
+        
+        if (!LayoutDataJsonString.IsEmpty())
+        {
+            // Parse the JSON array
+            TArray<TSharedPtr<FJsonValue>> LayoutDataArray;
+            TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(LayoutDataJsonString);
+            if (FJsonSerializer::Deserialize(Reader, LayoutDataArray))
+            {
+                Response->SetStringField(TEXT("status"), TEXT("success"));
+                Response->SetArrayField(TEXT("data"), LayoutDataArray);
+            }
+            else
+            {
+                Response->SetStringField(TEXT("error"), TEXT("Failed to parse layout data JSON from subsystem."));
+            }
+        }
+        else
+        {
+            Response->SetStringField(TEXT("error"), TEXT("GetLayoutData from subsystem returned empty data. Check logs for details."));
+        }
+    }
+    else if (Command == TEXT("check_widget_overlap"))
+    {
+        UUmgGetSubsystem* GetSubsystem = GEditor->GetEditorSubsystem<UUmgGetSubsystem>();
+        
+        const TArray<TSharedPtr<FJsonValue>>* WidgetIdsJsonArray;
+        if (Params->TryGetArrayField(TEXT("widget_ids"), WidgetIdsJsonArray))
+        {
+            TArray<FString> WidgetIds;
+            for (const TSharedPtr<FJsonValue>& JsonValue : *WidgetIdsJsonArray)
+            {
+                WidgetIds.Add(JsonValue->AsString());
+            }
+            
+            bool bHasOverlap = GetSubsystem->CheckWidgetOverlap(TargetBlueprint, WidgetIds);
+            
+            Response->SetStringField(TEXT("status"), TEXT("success"));
+            Response->SetBoolField(TEXT("has_overlap"), bHasOverlap);
+        }
+        else
+        {
+            Response->SetStringField(TEXT("error"), TEXT("Missing 'widget_ids' parameter."));
+        }
+    }
     // ... other GET commands
     
     // --- SET/ACTION COMMANDS ---

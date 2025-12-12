@@ -12,12 +12,14 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "UObject/UnrealType.h"
+#include "UObject/UObjectGlobals.h"
 #include "Misc/PackageName.h"
 #include "UObject/ObjectMacros.h"
 #include "Async/Async.h"
 #include "WidgetBlueprintFactory.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Kismet2/BlueprintEditorUtils.h"
+#include "Styling/SlateBrush.h"
 
 // Log category for this module
 DEFINE_LOG_CATEGORY_STATIC(LogUmgMcp, Log, All);
@@ -25,6 +27,50 @@ DEFINE_LOG_CATEGORY_STATIC(LogUmgMcp, Log, All);
 // Forward declarations
 static UWidget* CreateWidgetFromJson(const TSharedPtr<FJsonObject>& WidgetJson, UWidgetTree* WidgetTree, UWidget* ParentWidget);
 static TSharedPtr<FJsonObject> NormalizeJsonKeysToPascalCase(const TSharedPtr<FJsonObject>& SourceJson);
+static bool ApplySlateBrushProperty(UWidget* TargetWidget, const FString& PropertyName, const TSharedPtr<FJsonObject>& BrushJson);
+static bool ApplySlateBrushProperty(UWidget* TargetWidget, const FString& PropertyName, const TSharedPtr<FJsonObject>& BrushJson)
+{
+    if (!TargetWidget || !BrushJson.IsValid())
+    {
+        return false;
+    }
+
+    FProperty* Property = TargetWidget->GetClass()->FindPropertyByName(*PropertyName);
+    FStructProperty* StructProperty = CastField<FStructProperty>(Property);
+    if (!StructProperty || StructProperty->Struct != TBaseStructure<FSlateBrush>::Get())
+    {
+        return false;
+    }
+
+    TSharedPtr<FJsonObject> BrushData = MakeShared<FJsonObject>(*BrushJson);
+    FString ResourcePath;
+    BrushData->TryGetStringField(TEXT("ResourceObject"), ResourcePath);
+    BrushData->RemoveField(TEXT("ResourceObject"));
+
+    FSlateBrush NewBrush;
+    if (!FJsonObjectConverter::JsonObjectToUStruct(BrushData.ToSharedRef(), StructProperty->Struct, &NewBrush, 0, 0))
+    {
+        UE_LOG(LogUmgMcp, Warning, TEXT("ApplySlateBrushProperty: Failed to deserialize brush for '%s' on widget '%s'."), *PropertyName, *TargetWidget->GetName());
+        return false;
+    }
+
+    if (!ResourcePath.IsEmpty())
+    {
+        UObject* ResourceObject = StaticLoadObject(UObject::StaticClass(), nullptr, *ResourcePath);
+        if (ResourceObject)
+        {
+            NewBrush.SetResourceObject(ResourceObject);
+        }
+        else
+        {
+            UE_LOG(LogUmgMcp, Warning, TEXT("ApplySlateBrushProperty: Failed to load resource '%s' for widget '%s'."), *ResourcePath, *TargetWidget->GetName());
+        }
+    }
+
+    void* Destination = StructProperty->ContainerPtrToValuePtr<void>(TargetWidget);
+    StructProperty->Struct->CopyScriptStruct(Destination, &NewBrush);
+    return true;
+}
 
 bool ApplyJsonToUmgAsset_GameThread(const FString& AssetPath, const FString& JsonData);
 
@@ -45,13 +91,34 @@ static TSharedPtr<FJsonObject> NormalizeJsonKeysToPascalCase(const TSharedPtr<FJ
     
     TSharedPtr<FJsonObject> NormalizedJson = MakeShared<FJsonObject>();
     
+    auto ShouldPromoteFirstChar = [](const FString& Key) -> bool
+    {
+        if (Key.Len() == 0)
+        {
+            return false;
+        }
+
+        if (!FChar::IsLower(Key[0]))
+        {
+            return false;
+        }
+
+        if (Key.Len() == 1)
+        {
+            return true;
+        }
+
+        const TCHAR SecondChar = Key[1];
+        return FChar::IsLower(SecondChar);
+    };
+
     for (const auto& Pair : SourceJson->Values)
     {
         FString OriginalKey = Pair.Key;
         FString NormalizedKey = OriginalKey;
         
         // Convert first character to uppercase (camelCase → PascalCase)
-        if (NormalizedKey.Len() > 0 && FChar::IsLower(NormalizedKey[0]))
+        if (ShouldPromoteFirstChar(NormalizedKey))
         {
             NormalizedKey[0] = FChar::ToUpper(NormalizedKey[0]);
             UE_LOG(LogUmgMcp, Verbose, TEXT("NormalizeJsonKeys: '%s' → '%s'"), *OriginalKey, *NormalizedKey);
@@ -553,9 +620,48 @@ static UWidget* CreateWidgetFromJson(const TSharedPtr<FJsonObject>& WidgetJson, 
     // 3. Apply Widget Properties using JsonObjectToUStruct (Safe & Robust)
     if (WidgetProps->Values.Num() > 0)
     {
-        if (!FJsonObjectConverter::JsonObjectToUStruct(WidgetProps.ToSharedRef(), NewWidget->GetClass(), NewWidget, 0, 0))
+        TSharedPtr<FJsonObject> NormalizedWidgetProps = NormalizeJsonKeysToPascalCase(WidgetProps);
+        TMap<FString, TSharedPtr<FJsonObject>> SlateBrushOverrides;
+        TArray<FString> BrushFieldNames;
+
+        for (const auto& Field : NormalizedWidgetProps->Values)
         {
-             UE_LOG(LogUmgMcp, Warning, TEXT("CreateWidgetFromJson: Issues applying properties to '%s'."), *WidgetName);
+            const FString& FieldName = Field.Key;
+            const TSharedPtr<FJsonValue>& FieldValue = Field.Value;
+            if (FieldValue->Type != EJson::Object)
+            {
+                continue;
+            }
+
+            FProperty* Property = NewWidget->GetClass()->FindPropertyByName(*FieldName);
+            FStructProperty* StructProperty = CastField<FStructProperty>(Property);
+            if (StructProperty && StructProperty->Struct == TBaseStructure<FSlateBrush>::Get())
+            {
+                const TSharedPtr<FJsonObject>* BrushObjPtr;
+                if (FieldValue->TryGetObject(BrushObjPtr))
+                {
+                    SlateBrushOverrides.Add(FieldName, *BrushObjPtr);
+                    BrushFieldNames.Add(FieldName);
+                }
+            }
+        }
+
+        for (const FString& FieldName : BrushFieldNames)
+        {
+            NormalizedWidgetProps->RemoveField(FieldName);
+        }
+
+        if (NormalizedWidgetProps->Values.Num() > 0)
+        {
+            if (!FJsonObjectConverter::JsonObjectToUStruct(NormalizedWidgetProps.ToSharedRef(), NewWidget->GetClass(), NewWidget, 0, 0))
+            {
+                 UE_LOG(LogUmgMcp, Warning, TEXT("CreateWidgetFromJson: Issues applying properties to '%s'."), *WidgetName);
+            }
+        }
+
+        for (const TPair<FString, TSharedPtr<FJsonObject>>& BrushPair : SlateBrushOverrides)
+        {
+            ApplySlateBrushProperty(NewWidget, BrushPair.Key, BrushPair.Value);
         }
     }
 
